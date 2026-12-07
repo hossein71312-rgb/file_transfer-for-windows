@@ -1,7 +1,7 @@
 name: file_transfer
 description: انتقال فایل بین گوشی و کامپیوتر
 publish_to: none
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ">=3.0.0 <4.0.0"
@@ -13,6 +13,14 @@ dependencies:
   shared_preferences: ^2.2.3
   permission_handler: ^11.3.1
   path: ^1.9.0
+  desktop_drop: ^0.5.0
+  wakelock_plus: ^1.2.8
 
 flutter:
   uses-material-design: true
+  fonts:
+    - family: Vazirmatn
+      fonts:
+        - asset: assets/fonts/Vazirmatn-Regular.ttf
+        - asset: assets/fonts/Vazirmatn-Bold.ttf
+          weight: 700

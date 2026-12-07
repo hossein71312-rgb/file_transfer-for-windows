@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 const int kHttpPort = 48765;
 const int kDiscoveryPort = 48766;
@@ -15,6 +16,7 @@ class Peer {
   String name;
   final String ip;
   final int port;
+  final String type; // a = اندروید، w = ویندوز
   DateTime lastSeen;
   final bool manual;
   Peer({
@@ -23,6 +25,7 @@ class Peer {
     required this.ip,
     required this.port,
     required this.lastSeen,
+    this.type = '?',
     this.manual = false,
   });
 }
@@ -38,6 +41,9 @@ class TransferItem {
   TransferState state = TransferState.running;
   String? error;
   String? savedPath;
+  String? text;
+  DateTime? ended;
+  final DateTime started = DateTime.now();
   TransferItem({
     required this.name,
     required this.isSend,
@@ -45,6 +51,23 @@ class TransferItem {
     required this.total,
   });
   double get progress => total <= 0 ? 0 : (done / total).clamp(0.0, 1.0);
+
+  void end(TransferState st, {String? err}) {
+    state = st;
+    error = err;
+    ended = DateTime.now();
+  }
+
+  double get bytesPerSec {
+    final sec = (ended ?? DateTime.now()).difference(started).inMilliseconds / 1000.0;
+    return sec <= 0.3 ? 0 : done / sec;
+  }
+
+  int? get etaSeconds {
+    final b = bytesPerSec;
+    if (b <= 0 || total <= 0) return null;
+    return ((total - done) / b).round();
+  }
 }
 
 class TransferService extends ChangeNotifier {
@@ -63,6 +86,27 @@ class TransferService extends ChangeNotifier {
   RawDatagramSocket? _udp;
   Timer? _timer;
   int _beats = 0;
+  int _active = 0;
+
+  void _busyStart() {
+    _active++;
+    if (_active == 1) {
+      try {
+        WakelockPlus.enable().catchError((_) {});
+      } catch (_) {}
+    }
+  }
+
+  void _busyEnd() {
+    if (_active > 0) _active--;
+    if (_active == 0) {
+      try {
+        WakelockPlus.disable().catchError((_) {});
+      } catch (_) {}
+    }
+  }
+
+  String get _typeCode => Platform.isAndroid ? 'a' : 'w';
   DateTime _lastNotify = DateTime.fromMillisecondsSinceEpoch(0);
 
   Future<void> init() async {
@@ -134,11 +178,13 @@ class TransferService extends ChangeNotifier {
       final path = req.uri.path;
       if (req.method == 'GET' && path == '/info') {
         req.response.headers.contentType = ContentType.json;
-        req.response.write(jsonEncode({'id': id, 'name': name}));
+        req.response.write(jsonEncode({'id': id, 'name': name, 'type': _typeCode}));
         await req.response.close();
       } else if (req.method == 'POST' && path == '/check') {
         req.response.statusCode = req.headers.value('x-pin') == pin ? 200 : 403;
         await req.response.close();
+      } else if (req.method == 'POST' && path == '/text') {
+        await _receiveText(req);
       } else if (req.method == 'POST' && path == '/send') {
         await _receive(req);
       } else {
@@ -170,6 +216,7 @@ class TransferService extends ChangeNotifier {
     );
     items.insert(0, item);
     notifyListeners();
+    _busyStart();
     File? file;
     try {
       final dir = Directory(saveDir);
@@ -182,13 +229,12 @@ class TransferService extends ChangeNotifier {
         return chunk;
       }));
       await sink.close();
-      item.state = TransferState.done;
+      item.end(TransferState.done);
       item.savedPath = file.path;
       req.response.statusCode = 200;
       await req.response.close();
     } catch (e) {
-      item.state = TransferState.error;
-      item.error = 'ذخیره نشد: $e';
+      item.end(TransferState.error, err: 'ذخیره نشد: $e');
       try {
         if (file != null && await file.exists()) await file.delete();
       } catch (_) {}
@@ -197,7 +243,31 @@ class TransferService extends ChangeNotifier {
         req.response.write('$e');
         await req.response.close();
       } catch (_) {}
+    } finally {
+      _busyEnd();
     }
+    notifyListeners();
+  }
+
+  Future<void> _receiveText(HttpRequest req) async {
+    if (req.headers.value('x-pin') != pin) {
+      req.response.statusCode = 403;
+      await req.response.close();
+      return;
+    }
+    if (req.contentLength > 1000000) {
+      req.response.statusCode = 413;
+      await req.response.close();
+      return;
+    }
+    final text = await utf8.decoder.bind(req).join();
+    final sender = Uri.decodeComponent(req.headers.value('x-sender') ?? 'ناشناس');
+    final item = TransferItem(name: 'متن', isSend: false, peerName: sender, total: text.length);
+    item.text = text;
+    item.end(TransferState.done);
+    items.insert(0, item);
+    req.response.statusCode = 200;
+    await req.response.close();
     notifyListeners();
   }
 
@@ -262,6 +332,7 @@ class TransferService extends ChangeNotifier {
       final ip = d.address.address;
       final peerName = Uri.decodeComponent(parts[2]);
       final port = int.tryParse(parts[3]) ?? kHttpPort;
+      final type = parts.length > 4 ? parts[4] : '?';
       final old = peers[ip];
       if (old == null) {
         peers[ip] = Peer(
@@ -269,6 +340,7 @@ class TransferService extends ChangeNotifier {
           name: peerName,
           ip: ip,
           port: port,
+          type: type,
           lastSeen: DateTime.now(),
         );
         notifyListeners();
@@ -295,7 +367,7 @@ class TransferService extends ChangeNotifier {
     if (stale.isNotEmpty) notifyListeners();
     final s = _udp;
     if (s == null) return;
-    final data = utf8.encode('FT1|$id|${Uri.encodeComponent(name)}|$kHttpPort');
+    final data = utf8.encode('FT1|$id|${Uri.encodeComponent(name)}|$kHttpPort|$_typeCode');
     final targets = <String>{'255.255.255.255'};
     for (final ip in myIps) {
       final a = ip.split('.');
@@ -339,6 +411,7 @@ class TransferService extends ChangeNotifier {
         name: (m['name'] ?? ip).toString(),
         ip: ip,
         port: kHttpPort,
+        type: (m['type'] ?? '?').toString(),
         lastSeen: DateTime.now(),
         manual: true,
       );
@@ -389,6 +462,7 @@ class TransferService extends ChangeNotifier {
     final item = TransferItem(name: fileName, isSend: true, peerName: peer.name, total: len);
     items.insert(0, item);
     notifyListeners();
+    _busyStart();
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
       final req = await c.postUrl(Uri.parse('http://${peer.ip}:${peer.port}/send'));
@@ -407,18 +481,44 @@ class TransferService extends ChangeNotifier {
       final body = await utf8.decoder.bind(res).join();
       if (res.statusCode == 200) {
         item.done = len;
-        item.state = TransferState.done;
+        item.end(TransferState.done);
         notifyListeners();
         return true;
       }
-      item.state = TransferState.error;
-      item.error = res.statusCode == 403 ? 'رمز اشتباه است' : 'خطا ${res.statusCode}: $body';
+      item.end(TransferState.error,
+          err: res.statusCode == 403 ? 'رمز اشتباه است' : 'خطا ${res.statusCode}: $body');
       notifyListeners();
       return false;
     } catch (e) {
-      item.state = TransferState.error;
-      item.error = 'ارسال نشد: $e';
+      item.end(TransferState.error, err: 'ارسال نشد: $e');
       notifyListeners();
+      return false;
+    } finally {
+      _busyEnd();
+      c.close(force: true);
+    }
+  }
+
+  Future<bool> sendText(Peer peer, String pinValue, String text) async {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    try {
+      final data = utf8.encode(text);
+      final req = await c.postUrl(Uri.parse('http://${peer.ip}:${peer.port}/text'));
+      req.headers.set('x-pin', pinValue);
+      req.headers.set('x-sender', Uri.encodeComponent(name));
+      req.headers.contentType = ContentType('text', 'plain', charset: 'utf-8');
+      req.contentLength = data.length;
+      req.add(data);
+      final res = await req.close();
+      await res.drain();
+      if (res.statusCode != 200) return false;
+      final item = TransferItem(name: 'متن', isSend: true, peerName: peer.name, total: text.length);
+      item.text = text;
+      item.end(TransferState.done);
+      items.insert(0, item);
+      notifyListeners();
+      return true;
+    } catch (_) {
       return false;
     } finally {
       c.close(force: true);
